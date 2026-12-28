@@ -4,6 +4,7 @@ import sqlite3
 import secrets
 import hashlib
 import json
+import time
 import urllib.request
 from datetime import datetime, timezone
 from typing import Optional
@@ -400,13 +401,26 @@ def ask_gemini(message, history=None):
             "parts": [{"text": live_context + message}]
         })
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=genai_types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-            )
-        )
+        response = None
+
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=contents,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                    )
+                )
+                break
+            except Exception as retry_error:
+                retry_message = str(retry_error)
+                if "503" in retry_message or "UNAVAILABLE" in retry_message:
+                    print(f"Gemini temporarily busy. Retry {attempt + 1}/3")
+                    if attempt < 2:
+                        time.sleep(2 * (attempt + 1))
+                        continue
+                raise
 
         answer = getattr(response, "text", None)
         return answer.strip() if answer else "Sorry, I could not generate a response."
