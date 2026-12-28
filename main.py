@@ -3,6 +3,8 @@ import re
 import sqlite3
 import secrets
 import hashlib
+import json
+import urllib.request
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -30,6 +32,7 @@ OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip().lower()
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
 
 app = FastAPI(title=APP_TITLE)
 
@@ -283,7 +286,99 @@ Do not claim that Nirale AI was created by Google or by Nirale AI itself. If ask
 Use Markdown when useful. For programming code, use fenced code blocks with the correct language.
 Do not expose passwords, API keys, session tokens or private user data.
 For terminal/Linux commands, always give exact copy-paste-ready commands in fenced code blocks and clearly state the folder to run them in. Never claim that a browser can automatically execute commands on the user's Kali terminal.
+Always respect the time period explicitly requested by the user.
+If the user asks for current or latest information, answer only with information verified as current at the time of the question.
+If the user asks about a past year or date, answer only about that requested historical period.
+Never mix historical information with current information unless the user explicitly asks for a comparison.
+If live search results are unavailable or their dates cannot be verified, clearly say that the information could not be verified.
+
 """
+
+
+
+def tavily_search(message):
+    if not TAVILY_API_KEY:
+        return ""
+
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", message)
+    requested_year = int(year_match.group(1)) if year_match else None
+    historical = requested_year is not None and requested_year < datetime.now().year
+
+    keywords = (
+        "current", "latest", "today", "now", "recent", "news",
+        "weather", "price", "president", "prime minister",
+        "chief minister", "ಈಗಿನ", "ಇದಿನ", "ಪ್ರಸ್ತತ",
+        "ಇತ್ತಚಿನ", "ಇದ", "ಈಗ", "ಸದ್ಯ", "ಮಖ್ಯಮತ್ರಿ",
+        "ಪ್ರಧನಿ", "ಸದ್ದಿ", "ಹವಮನ", "ಬೆಲೆ",
+        "egina", "ivagina", "ivaga", "yaru", "cm"
+    )
+
+    if not historical and not any(word in message.lower() for word in keywords):
+        return ""
+
+    try:
+        search_query = message
+        payload_data = {
+            "query": search_query,
+            "search_depth": "advanced",
+            "max_results": 8
+        }
+
+        if historical:
+            payload_data["topic"] = "general"
+        else:
+            payload_data["topic"] = "news"
+            payload_data["time_range"] = "month"
+
+        payload = json.dumps(payload_data).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {TAVILY_API_KEY}"
+            },
+            method="POST"
+        )
+
+        with urllib.request.urlopen(req, timeout=12) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        results = data.get("results", [])
+        if not results:
+            return ""
+
+        lines = []
+        for item in results[:8]:
+            lines.append(
+                f"Title: {item.get('title', '')}\n"
+                f"URL: {item.get('url', '')}\n"
+                f"Published date: {item.get('published_date', 'Unknown')}\n"
+                f"Content: {item.get('content', '')[:1200]}"
+            )
+
+        if historical:
+            instruction = (
+                f"Answer only about the historical year {requested_year}. "
+                "Do not use current events as the answer. "
+            )
+        else:
+            instruction = (
+                "Answer the current-information question using recent sources. "
+                "Check publication dates and explain uncertainty. "
+            )
+
+        return (
+            instruction
+            + "Do not invent facts. Reply in the user's language.\n\n"
+            + "\n\n".join(lines)
+            + "\n\nUser question: "
+        )
+
+    except Exception as e:
+        print("Tavily Search Error:", str(e))
+        return ""
 
 def ask_gemini(message, history=None):
     if not genai or not genai_types or not GEMINI_API_KEY:
@@ -299,18 +394,10 @@ def ask_gemini(message, history=None):
                 "parts": [{"text": item["content"]}]
             })
 
-        live_data_instruction = (
-            "For questions about current or time-sensitive information, "
-            "such as latest news, current officials, prices, weather, and "
-            "recent events, use Google Search to verify the latest facts. "
-            "Prefer official and reliable sources. Do not guess or present "
-            "outdated information as current. If the information cannot be "
-            "verified, say so clearly. Reply in the user's language.\n\n"
-        )
-
+        live_context = tavily_search(message)
         contents.append({
             "role": "user",
-            "parts": [{"text": live_data_instruction + message}]
+            "parts": [{"text": live_context + message}]
         })
 
         response = client.models.generate_content(
@@ -318,11 +405,6 @@ def ask_gemini(message, history=None):
             contents=contents,
             config=genai_types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
-                tools=[
-                    genai_types.Tool(
-                        google_search=genai_types.GoogleSearch()
-                    )
-                ]
             )
         )
 
@@ -668,7 +750,6 @@ def chat(body: ChatBody, request: Request):
     c.commit()
     c.close()
 
-    from fastapi.responses import JSONResponse
     r = JSONResponse({
         "ok": True,
         "answer": answer,
